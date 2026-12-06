@@ -3,267 +3,282 @@ import re
 import sqlite3
 import logging
 import asyncio
-from urllib.parse import urlparse
-
-from telegram import Update
+from datetime import datetime
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+)
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler, ContextTypes, filters
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ContextTypes, filters,
 )
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-ADMIN_IDS = {
-    int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",")
-    if x.strip().isdigit()
-}
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 DB_PATH = os.getenv("DATABASE_PATH", "citanova.sqlite3")
+OFFICIAL_URL = "https://sede.administracionespublicas.gob.es/pagina/index/directorio/icpplus"
 
-logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("citanova")
 
+PROVINCES = [
+    "Madrid", "Barcelona", "Valencia", "Sevilla", "Alicante", "Málaga",
+    "Murcia", "Cádiz", "Granada", "Zaragoza", "Girona", "Tarragona",
+    "Castellón", "Almería", "Córdoba", "Toledo", "Cuenca", "Ciudad Real",
+    "Guadalajara", "Salamanca", "Valladolid", "A Coruña", "Pontevedra",
+    "Asturias", "Cantabria", "Bizkaia", "Gipuzkoa", "Araba", "Navarra",
+    "La Rioja", "Badajoz", "Cáceres", "Huelva", "Jaén", "Huesca", "Teruel",
+    "Lleida", "León", "Burgos", "Palencia", "Segovia", "Soria", "Zamora",
+    "Ávila", "Ourense", "Lugo", "Las Palmas", "Santa Cruz de Tenerife",
+    "Baleares", "Ceuta", "Melilla"
+]
+PROCEDURES = ["TOMA DE HUELLAS", "Autorización de regreso", "Certificado UE", "Otros trámites"]
+OFFICES = ["جميع المكاتب", "مكتب محدد"]
+PERIODS = ["أي وقت", "الصباح", "بعد الظهر"]
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS profiles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id INTEGER NOT NULL,
-            label TEXT NOT NULL,
-            city TEXT NOT NULL,
-            office TEXT NOT NULL DEFAULT 'Todos',
-            procedure TEXT NOT NULL DEFAULT 'TOMA DE HUELLAS',
-            active INTEGER NOT NULL DEFAULT 1,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_chat ON profiles(chat_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_city ON profiles(city)")
-    conn.commit()
-    return conn
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute("""
+    CREATE TABLE IF NOT EXISTS profiles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id INTEGER NOT NULL,
+      label TEXT NOT NULL,
+      service TEXT NOT NULL DEFAULT 'Extranjería',
+      province TEXT NOT NULL,
+      procedure TEXT NOT NULL,
+      office TEXT NOT NULL,
+      period TEXT NOT NULL DEFAULT 'أي وقت',
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS notices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      profile_id INTEGER NOT NULL,
+      notice_text TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    con.commit()
+    return con
 
+def norm(s):
+    return re.sub(r"\s+", " ", (s or "").strip()).casefold()
 
-def clean(value: str, limit: int = 80) -> str:
-    return re.sub(r"\s+", " ", (value or "")).strip()[:limit]
-
-
-def norm(value: str) -> str:
-    return clean(value).casefold()
-
-
-def extract_links(message) -> list[str]:
-    links = []
-    text = message.text or message.caption or ""
-    entities = list(message.entities or []) + list(message.caption_entities or [])
-    for entity in entities:
-        if entity.type == "url":
-            links.append(text[entity.offset:entity.offset + entity.length])
-        elif entity.type == "text_link" and entity.url:
-            links.append(entity.url)
-    links.extend(re.findall(r"https?://[^\s<>]+", text))
-    result = []
-    for link in links:
-        link = link.rstrip(".,);]")
-        if urlparse(link).scheme in ("http", "https") and link not in result:
-            result.append(link)
-    return result
-
-
-def all_spain(city: str) -> bool:
-    return norm(city) in {"أي مدينة", "cualquier ciudad", "toda españa", "toda espana"}
-
+def main_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 بحث عن موعد / إضافة طلب", callback_data="new")],
+        [InlineKeyboardButton("📁 ملفاتي وطلباتي", callback_data="list")],
+        [InlineKeyboardButton("🌐 فتح الموقع الرسمي", url=OFFICIAL_URL)],
+        [InlineKeyboardButton("ℹ️ المساعدة", callback_data="help")],
+    ])
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("profile_step", None)
-    context.user_data.pop("profile_draft", None)
+    context.user_data.clear()
     await update.effective_message.reply_text(
-        "مرحبا بك في CitaNova Bot España 🇪🇸\n\n"
-        "هذا البوت كينظم ملفات تنبيهات مواعيد TOMA DE HUELLAS.\n\n"
-        "/nuevo — إضافة ملف جديد\n"
-        "/misavisos — عرض الملفات\n"
-        "/borrar — حذف جميع الملفات\n"
-        "/ayuda — المساعدة\n\n"
-        "مهم: ما ترسلش NIE أو جواز السفر أو معلومات هوية حساسة."
+        "مرحبا بك في CitaNova España 🇪🇸\n\n"
+        "نظام لتنظيم عدة ملفات بحث، كل ملف مرتبط بالمقاطعة والإجراء والمكتب والتفضيلات ديالو.\n"
+        "يمكنك مراجعة الطلبات واستقبال التنبيهات عند ورود إعلان من مصدر موثوق.\n\n"
+        "تنبيه: لا ترسل NIE أو جواز السفر أو بيانات هوية حساسة. "
+        "البوت لا يحجز الموعد ولا يتجاوز CAPTCHA؛ يفتح الموقع الرسمي لتكمل بنفسك.",
+        reply_markup=main_menu()
     )
-
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "إضافة ملف جديد كتكون بثلاث مراحل: اسم تعريفي، المدينة، ثم المكتب.\n"
-        "يمكنك إضافة أكثر من ملف، وكل ملف كيتلقى التنبيه حسب مدينته ومكتبه.\n\n"
-        "الإجراء المسجل حالياً هو TOMA DE HUELLAS.\n"
-        "التنبيهات كتُرسل فقط عند وصول إعلان موثوق للبوت؛ ما كاينش حجز آلي. "
-        "راجع الموقع الرسمي وأكمل CAPTCHA والتأكيد بنفسك."
+        "الأوامر:\n/start — القائمة الرئيسية\n/nuevo — إضافة ملف بحث\n/misavisos — عرض الملفات\n"
+        "/borrar — حذف جميع ملفاتك\n\n"
+        "كل ملف يحفظ إعدادات مستقلة. التنبيهات الحالية تعتمد على إعلانات يرسلها المشرف؛ "
+        "لم يتم ربط البوت بعد بمصدر رسمي آلي للتحقق من توفر المواعيد.\n"
+        "عند الانتقال للموقع الرسمي، أدخل البيانات وحل CAPTCHA وأكمل التأكيد بنفسك."
     )
 
+async def begin_new(chat, context):
+    context.user_data["draft"] = {}
+    context.user_data["step"] = "label"
+    await chat.reply_text("المرحلة 1/6: اكتب اسماً تعريفياً للملف، مثل: ملف تجريبي 1.\nلا تكتب رقم NIE أو جواز السفر.")
 
-async def new_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["profile_step"] = "label"
-    context.user_data["profile_draft"] = {}
-    await update.effective_message.reply_text(
-        "المرحلة 1 من 3: كتب اسماً تعريفياً للملف، مثلاً: ملف 1 أو ملف أحمد.\n"
-        "استعمل اسماً مختصراً، وما تكتبش رقم NIE أو جواز السفر."
-    )
+async def new_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await begin_new(update.effective_message, context)
 
-
-async def my_profiles(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    conn = db()
-    rows = conn.execute(
-        "SELECT id, label, city, office, procedure, created_at "
-        "FROM profiles WHERE chat_id=? AND active=1 ORDER BY id DESC",
-        (update.effective_chat.id,),
-    ).fetchall()
-    conn.close()
+async def list_profiles(chat_id, message):
+    con = db()
+    rows = con.execute("SELECT * FROM profiles WHERE chat_id=? AND active=1 ORDER BY id DESC", (chat_id,)).fetchall()
+    con.close()
     if not rows:
-        await update.effective_message.reply_text("ما عندك حتى ملف مسجل. استعمل /nuevo لإضافة أول ملف.")
+        await message.reply_text("ما عندك حتى ملف محفوظ. استعمل /nuevo لإضافة ملف.")
         return
-    lines = ["الملفات المسجلة ديالك:"]
-    for pid, label, city, office, procedure, created in rows:
-        lines.append(
-            f"\nCN-{pid:05d} — {label}\n"
-            f"المدينة: {city}\nالمكتب: {office}\nالإجراء: {procedure}"
+    for r in rows:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔔 حالة الملف", callback_data=f"status:{r['id']}"),
+             InlineKeyboardButton("🗑 حذف", callback_data=f"delete:{r['id']}")],
+            [InlineKeyboardButton("🌐 فتح الموقع الرسمي", url=OFFICIAL_URL)]
+        ])
+        await message.reply_text(
+            f"📁 CN-{r['id']:05d} — {r['label']}\n"
+            f"الخدمة: {r['service']}\nالمقاطعة: {r['province']}\n"
+            f"الإجراء: {r['procedure']}\nالمكتب: {r['office']}\n"
+            f"الفترة: {r['period']}\nالحالة: {'نشط' if r['active'] else 'متوقف'}",
+            reply_markup=kb
         )
-    await update.effective_message.reply_text("\n".join(lines))
 
+async def my_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await list_profiles(update.effective_chat.id, update.effective_message)
 
-async def delete_profiles(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    conn = db()
-    cur = conn.execute("DELETE FROM profiles WHERE chat_id=?", (update.effective_chat.id,))
-    deleted = cur.rowcount
-    conn.commit()
-    conn.close()
-    context.user_data.pop("profile_step", None)
-    context.user_data.pop("profile_draft", None)
-    await update.effective_message.reply_text(f"تم حذف {deleted} ملف/ملفات التنبيه من البوت.")
+async def delete_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    con = db()
+    cur = con.execute("DELETE FROM profiles WHERE chat_id=?", (update.effective_chat.id,))
+    con.commit(); con.close()
+    context.user_data.clear()
+    await update.effective_message.reply_text(f"تم حذف {cur.rowcount} ملف.")
 
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data = q.data or ""
+    if data == "new":
+        await begin_new(q.message, context); return
+    if data == "list":
+        await list_profiles(q.message.chat_id, q.message); return
+    if data == "help":
+        await help_cmd(update, context); return
+    if data.startswith("delete:"):
+        pid = int(data.split(":")[1])
+        con = db()
+        cur = con.execute("DELETE FROM profiles WHERE id=? AND chat_id=?", (pid, q.message.chat_id))
+        con.commit(); con.close()
+        await q.edit_message_text("تم حذف الملف." if cur.rowcount else "لم يتم العثور على الملف.")
+        return
+    if data.startswith("status:"):
+        pid = int(data.split(":")[1])
+        con = db()
+        r = con.execute("SELECT * FROM profiles WHERE id=? AND chat_id=?", (pid, q.message.chat_id)).fetchone()
+        notices = con.execute("SELECT notice_text,created_at FROM notices WHERE profile_id=? ORDER BY id DESC LIMIT 5", (pid,)).fetchall()
+        con.close()
+        if not r:
+            await q.message.reply_text("الملف غير موجود."); return
+        text = f"حالة CN-{pid:05d}: نشط\nالمقاطعة: {r['province']}\nالمكتب: {r['office']}\n"
+        text += "\nآخر التنبيهات:\n" + ("\n".join(f"• {n['created_at']}: {n['notice_text'][:250]}" for n in notices) if notices else "لا توجد تنبيهات بعد.")
+        await q.message.reply_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("فتح الموقع الرسمي", url=OFFICIAL_URL)]]))
+        return
+
+def keyboard(options, prefix):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(x, callback_data=f"{prefix}:{i}")] for i, x in enumerate(options)])
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
-    chat_id = update.effective_chat.id
-    text = clean(msg.text or msg.caption or "", 3000)
-
-    step = context.user_data.get("profile_step")
-    draft = context.user_data.setdefault("profile_draft", {})
+    step = context.user_data.get("step")
+    draft = context.user_data.get("draft", {})
+    value = re.sub(r"\s+", " ", (msg.text or "").strip())[:100]
     if step == "label":
-        if len(text) < 2:
-            await msg.reply_text("كتب اسماً تعريفياً واضحاً للملف.")
-            return
-        draft["label"] = clean(text, 60)
-        context.user_data["profile_step"] = "city"
-        await msg.reply_text("المرحلة 2 من 3: كتب المدينة، مثلاً Madrid أو Barcelona، أو «أي مدينة».")
-        return
-    if step == "city":
-        if len(text) < 2:
-            await msg.reply_text("كتب اسم مدينة واضح، أو «أي مدينة».")
-            return
-        draft["city"] = clean(text, 80)
-        context.user_data["profile_step"] = "office"
-        await msg.reply_text("المرحلة 3 من 3: كتب اسم المكتب، أو كتب «جميع المكاتب».")
-        return
-    if step == "office":
-        if len(text) < 2:
-            await msg.reply_text("كتب اسم المكتب أو «جميع المكاتب».")
-            return
-        draft["office"] = clean(text, 100)
-        conn = db()
-        cur = conn.execute(
-            "INSERT INTO profiles(chat_id,label,city,office,procedure) VALUES(?,?,?,?,?)",
-            (chat_id, draft["label"], draft["city"], draft["office"], "TOMA DE HUELLAS"),
+        if len(value) < 2:
+            await msg.reply_text("كتب اسماً تعريفياً واضحاً."); return
+        draft["label"] = value
+        context.user_data["step"] = "service"
+        await msg.reply_text("المرحلة 2/6: اختار نوع الخدمة.", reply_markup=keyboard(["Extranjería", "Registro Civil", "DGT"], "service"))
+    elif step == "province":
+        if len(value) < 2:
+            await msg.reply_text("كتب اسم المقاطعة."); return
+        draft["province"] = value
+        context.user_data["step"] = "procedure"
+        await msg.reply_text("المرحلة 4/6: اختار الإجراء.", reply_markup=keyboard(PROCEDURES, "procedure"))
+    elif step == "office_name":
+        if len(value) < 2:
+            await msg.reply_text("كتب اسم المكتب."); return
+        draft["office"] = value
+        context.user_data["step"] = "period"
+        await msg.reply_text("المرحلة 6/6: اختار الفترة المفضلة.", reply_markup=keyboard(PERIODS, "period"))
+    else:
+        if update.effective_chat.id in ADMIN_IDS:
+            await admin_announcement(update, context)
+        else:
+            await msg.reply_text("استعمل أزرار القائمة أو /nuevo لإضافة ملف.")
+
+async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    data = q.data.split(":")
+    kind, idx = data[0], int(data[1])
+    draft = context.user_data.setdefault("draft", {})
+    if kind == "service":
+        draft["service"] = ["Extranjería", "Registro Civil", "DGT"][idx]
+        context.user_data["step"] = "province"
+        await q.message.reply_text("المرحلة 3/6: اختار المقاطعة أو كتب اسمها.", reply_markup=keyboard(PROVINCES + ["أي مقاطعة"], "province_pick"))
+    elif kind == "province_pick":
+        draft["province"] = PROVINCES[idx] if idx < len(PROVINCES) else "أي مقاطعة"
+        context.user_data["step"] = "procedure"
+        await q.message.reply_text("المرحلة 4/6: اختار الإجراء.", reply_markup=keyboard(PROCEDURES, "procedure"))
+    elif kind == "procedure":
+        draft["procedure"] = PROCEDURES[idx]
+        context.user_data["step"] = "office_choice"
+        await q.message.reply_text("المرحلة 5/6: اختار المكتب.", reply_markup=keyboard(["جميع المكاتب", "مكتب محدد"], "office_choice"))
+    elif kind == "office_choice":
+        if idx == 0:
+            draft["office"] = "جميع المكاتب"
+            context.user_data["step"] = "period"
+            await q.message.reply_text("المرحلة 6/6: اختار الفترة المفضلة.", reply_markup=keyboard(PERIODS, "period"))
+        else:
+            context.user_data["step"] = "office_name"
+            await q.message.reply_text("كتب اسم المكتب المطلوب.")
+    elif kind == "period":
+        draft["period"] = PERIODS[idx]
+        con = db()
+        cur = con.execute(
+            "INSERT INTO profiles(chat_id,label,service,province,procedure,office,period) VALUES(?,?,?,?,?,?,?)",
+            (q.message.chat_id, draft["label"], draft["service"], draft["province"], draft["procedure"], draft["office"], draft["period"])
         )
-        profile_id = cur.lastrowid
-        conn.commit()
-        conn.close()
-        context.user_data.pop("profile_step", None)
-        context.user_data.pop("profile_draft", None)
-        await msg.reply_text(
-            "تسجل الملف بنجاح ✅\n\n"
-            f"الرمز: CN-{profile_id:05d}\n"
-            f"الملف: {draft.get('label', 'ملف')}\n"
-            f"المدينة: {draft.get('city', '')}\n"
-            f"المكتب: {draft.get('office', '')}\n"
-            "الإجراء: TOMA DE HUELLAS\n\n"
-            "استعمل /nuevo لإضافة ملف آخر أو /misavisos لعرض الملفات."
+        pid = cur.lastrowid; con.commit(); con.close()
+        context.user_data.pop("step", None); context.user_data.pop("draft", None)
+        await q.message.reply_text(
+            f"تم حفظ الملف بنجاح ✅\nCN-{pid:05d} — {draft['label']}\n"
+            f"{draft['service']} | {draft['province']}\n{draft['procedure']} | {draft['office']}\n"
+            f"الفترة: {draft['period']}\n\n"
+            "سيصلك تنبيه عند ورود إعلان مطابق من المشرف. هذا ليس رصداً آلياً للموقع الرسمي.",
+            reply_markup=main_menu()
         )
-        return
 
-    # Admin alert format: TOMA DE HUELLAS + Ciudad: Madrid + optional Oficina: ...
-    if chat_id in ADMIN_IDS:
-        if not text:
-            return
-        if not re.search(r"huellas|toma\s+de\s+huellas", text, re.I):
-            await msg.reply_text("ما بانش فالنص أنه إعلان TOMA DE HUELLAS؛ ما تصيفط حتى تنبيه.")
-            return
-        city_match = re.search(r"(?:ciudad|localidad|city|المدينة)\s*[:\-]\s*([^\n|,;]+)", text, re.I)
-        if not city_match:
-            await msg.reply_text("ما قدرتش نحدد المدينة. زيد سطر واضح بحال: Ciudad: Madrid")
-            return
-        city = clean(city_match.group(1), 80)
-        office_match = re.search(r"(?:oficina|office|المكتب)\s*[:\-]\s*([^\n|,;]+)", text, re.I)
-        office = clean(office_match.group(1), 100) if office_match else ""
-        links = extract_links(msg)
-        conn = db()
-        rows = conn.execute(
-            "SELECT DISTINCT chat_id,label,city,office FROM profiles WHERE active=1"
-        ).fetchall()
-        conn.close()
-        sent = 0
-        for target_chat, label, wanted_city, wanted_office in rows:
-            city_match_ok = all_spain(wanted_city) or norm(wanted_city) == norm(city)
-            office_match_ok = (
-                norm(wanted_office) in {"جميع المكاتب", "todos", "todas", "cualquier oficina"}
-                or not office
-                or norm(wanted_office) == norm(office)
-            )
-            if city_match_ok and office_match_ok:
-                body = (
-                    "🔔 إعلان موعد محتمل — CitaNova\n\n"
-                    f"الملف: {label}\nالمدينة: {city}\n"
-                    f"المكتب: {office or 'غير محدد في الإعلان'}\n"
-                    "الإجراء: TOMA DE HUELLAS\n\n"
-                    f"{text[:2500]}\n\n"
-                    "تحقق من المكتب والاختصاص والشروط؛ التنبيه لا يضمن بقاء الموعد متاحاً."
-                )
-                if links:
-                    body += "\n\nروابط الإعلان:\n" + "\n".join(links[:5])
-                try:
-                    await context.bot.send_message(
-                        chat_id=target_chat, text=body, disable_web_page_preview=True
-                    )
-                    sent += 1
-                except Exception:
-                    log.exception("Could not notify chat %s", target_chat)
-        await msg.reply_text(f"تمت معالجة الإعلان. عدد التنبيهات المرسلة: {sent}")
-        return
+async def admin_announcement(update, context):
+    text = update.effective_message.text or ""
+    if not re.search(r"toma\s+de\s+huellas|huellas", text, re.I):
+        await update.effective_message.reply_text("الإعلان غير معروف. اذكر TOMA DE HUELLAS بوضوح."); return
+    m = re.search(r"(?:ciudad|provincia|المدينة|المقاطعة)\s*[:\-]\s*([^\n,;]+)", text, re.I)
+    if not m:
+        await update.effective_message.reply_text("أضف سطراً مثل: Provincia: Madrid"); return
+    province = m.group(1).strip()
+    om = re.search(r"(?:oficina|office|المكتب)\s*[:\-]\s*([^\n,;]+)", text, re.I)
+    office = om.group(1).strip() if om else ""
+    con = db()
+    rows = con.execute("SELECT * FROM profiles WHERE active=1").fetchall()
+    sent = 0
+    for r in rows:
+        province_ok = norm(r["province"]) in (norm(province), "أي مقاطعة", "cualquier provincia")
+        office_ok = norm(r["office"]) in ("جميع المكاتب", "todos", "todas") or not office or norm(r["office"]) == norm(office)
+        if province_ok and office_ok and r["procedure"] == "TOMA DE HUELLAS":
+            try:
+                await context.bot.send_message(r["chat_id"], f"🔔 تنبيه CitaNova\nالملف: {r['label']}\nالمقاطعة: {province}\nالمكتب: {office or 'غير محدد'}\n\n{text[:2000]}\n\nتحقق من توفر الموعد والشروط بنفسك. افتح الموقع الرسمي وأكمل CAPTCHA والتأكيد يدوياً.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("فتح الموقع الرسمي", url=OFFICIAL_URL)]]))
+                con.execute("INSERT INTO notices(profile_id,notice_text) VALUES(?,?)", (r["id"], text[:1000]))
+                sent += 1
+            except Exception:
+                log.exception("Notification failed for profile %s", r["id"])
+    con.commit(); con.close()
+    await update.effective_message.reply_text(f"تم إرسال {sent} تنبيه/تنبيهات مطابقة.")
 
-    await msg.reply_text("استعمل /nuevo لإضافة ملف، أو /misavisos لعرض الملفات، أو /ayuda للمساعدة.")
-
-
-async def post_init(app: Application):
+async def post_init(app):
     db().close()
-    log.info("CitaNova started")
-
+    log.info("CitaNova started; official portal interaction is manual.")
 
 def main():
     if not TOKEN:
-        raise SystemExit("Set TELEGRAM_BOT_TOKEN in your hosting environment.")
+        raise SystemExit("Set TELEGRAM_BOT_TOKEN in environment.")
     if not ADMIN_IDS:
-        raise SystemExit("Set ADMIN_IDS with your Telegram numeric user ID.")
+        raise SystemExit("Set ADMIN_IDS in environment.")
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("ayuda", help_cmd))
-    app.add_handler(CommandHandler("nuevo", new_profile))
-    app.add_handler(CommandHandler("misavisos", my_profiles))
-    app.add_handler(CommandHandler("borrar", delete_profiles))
-    app.add_handler(MessageHandler(filters.TEXT | filters.CAPTION, handle_text))
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
-    finally:
-        if not loop.is_closed():
-            loop.close()
-
+    app.add_handler(CommandHandler("nuevo", new_cmd))
+    app.add_handler(CommandHandler("misavisos", my_cmd))
+    app.add_handler(CommandHandler("borrar", delete_all))
+    app.add_handler(CallbackQueryHandler(choose, pattern=r"^(service|province_pick|procedure|office_choice|period):"))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
