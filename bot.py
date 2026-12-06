@@ -57,6 +57,26 @@ def db():
       notice_text TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
+
+    # Migrate databases created by the earlier CitaNova version.
+    columns = {row[1] for row in con.execute("PRAGMA table_info(profiles)").fetchall()}
+    migrations = {
+        "service": "TEXT NOT NULL DEFAULT 'Extranjería'",
+        "province": "TEXT NOT NULL DEFAULT ''",
+        "procedure": "TEXT NOT NULL DEFAULT 'TOMA DE HUELLAS'",
+        "office": "TEXT NOT NULL DEFAULT 'جميع المكاتب'",
+        "period": "TEXT NOT NULL DEFAULT 'أي وقت'",
+        "active": "INTEGER NOT NULL DEFAULT 1",
+        "created_at": "TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
+    }
+    for column, definition in migrations.items():
+        if column not in columns:
+            con.execute(f"ALTER TABLE profiles ADD COLUMN {column} {definition}")
+
+    # Older builds called the province field 'city'. Preserve its values.
+    columns = {row[1] for row in con.execute("PRAGMA table_info(profiles)").fetchall()}
+    if "city" in columns:
+        con.execute("UPDATE profiles SET province=city WHERE province='' OR province IS NULL")
     con.commit()
     return con
 
@@ -278,10 +298,6 @@ def main():
     app.add_handler(CallbackQueryHandler(choose, pattern=r"^(service|province_pick|procedure|office_choice|period):"))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    # Create an event loop explicitly for environments where Python 3.14
-    # does not provide a current loop automatically.
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
