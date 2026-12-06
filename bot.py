@@ -278,6 +278,10 @@ def main():
     app.add_handler(CallbackQueryHandler(choose, pattern=r"^(service|province_pick|procedure|office_choice|period):"))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    # Create an event loop explicitly for environments where Python 3.14
+    # does not provide a current loop automatically.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
